@@ -68,7 +68,7 @@ lark-detox restore
 - **关闭不用的 skill**：只把不在白名单里的 `lark-*` 目录移到 `~/.agents/skills-disabled/`，不碰其他任何非飞书 skill，也不会误伤 `lark-cli --skills-layout suite` 的 `lark-suite` 合包。同时对 Antigravity、Claude Code、Codex、OpenClaw 等软链到 `~/.agents/skills/` 的 Agent 自动生效（保留原软链以便随时 `enable` / `restore` 无损恢复）。
 - **给 `lark-doc` 彻底去毒**：同时备份并替换 `lark-doc/SKILL.md` 和 `lark-doc/references/lark-doc-create-workflow.md`——跳过多步创作工作流、`Presentation Decision`、`init-draft` / `parse` 草稿校验，并明确禁止按 `--help` 的 `Related skills` 提示调用 `lark-cli skills read lark-doc*` 绕回 CLI 内嵌原版；默认用 `docs +create` / `+update` 配合 `--doc-format markdown --content -` 写大白话，完整保留读文档、编辑、插图、画板与思维笔记参考。
 - **压缩保留 skill 的简介**：把白名单里 `lark-*` 的冗长 `description` 压成一句话（保留 `/docx/`、`/wiki/`、`/sheets/`、`/base/`、`/app/` 含 `doubao.com` 的路径路由与 `/page/` 妙搭区分，原版同样自动备份），飞书提示词噪音可减少 **90%+**。
-- **多 Agent 兜底规则**：自动为本机已存在目录的 `~/.gemini/GEMINI.md`、`~/.gemini/config/GEMINI.md`、`~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md`（以及环境变量 `GEMINI_HOME`、`CLAUDE_CONFIG_DIR`、`CODEX_HOME` 对应的路径）写入带 `<!-- lark-detox:start/end -->` 边界标记的 3 行规则（也可在 `config.json` 用 `rule_files` 自定义）；执行 `lark-detox restore` 时自动干净清理（若文件原本仅含该规则块则直接删除，不留空文件）。
+- **多 Agent 兜底规则**：自动为本机已存在目录的 `~/.gemini/GEMINI.md`、`~/.claude/CLAUDE.md`、`~/.codex/AGENTS.md`（以及环境变量 `GEMINI_HOME`、`CLAUDE_CONFIG_DIR`、`CODEX_HOME` 对应的路径）写入带 `<!-- lark-detox:start/end -->` 边界标记的 3 行规则（不重复写入 `config/GEMINI.md`，从旧版升级时会自动清理；也可在 `config.json` 用 `rule_files` 自定义）；执行 `lark-detox restore` 时自动干净清理（若文件原本仅含该规则块则直接删除，不留空文件）。
 
 ## 默认保留的 8 个 skill
 

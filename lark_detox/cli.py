@@ -152,6 +152,8 @@ def cmd_apply(cfg: DetoxConfig, args: argparse.Namespace) -> int:
     print(f"{prefix}lark-doc workflow stubbed: {'yes' if report.detoxed_workflow else 'already clean / skipped'}")
     print(f"{prefix}Slimmed descriptions ({len(report.slimmed)}): {', '.join(report.slimmed) or '(none)'}")
     print(f"{prefix}Rule guardrails updated ({len(report.rules_updated)}): {_format_paths(report.rules_updated)}")
+    if report.rules_cleaned:
+        print(f"{prefix}Legacy duplicate rules cleaned ({len(report.rules_cleaned)}): {_format_paths(report.rules_cleaned)}")
     return 0
 
 

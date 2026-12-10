@@ -24,9 +24,12 @@ DEFAULT_KEEP_SKILLS: list[str] = [
 
 DEFAULT_RULE_FILES: list[str] = [
     "~/.gemini/GEMINI.md",
-    "~/.gemini/config/GEMINI.md",
     "~/.claude/CLAUDE.md",
     "~/.codex/AGENTS.md",
+]
+
+LEGACY_RULE_FILES: list[str] = [
+    "~/.gemini/config/GEMINI.md",
 ]
 
 DEFAULT_AGENT_SKILL_DIRS: list[str] = [

@@ -14,6 +14,7 @@ from .templates import (
     DETOXED_LARK_DOC_SKILL,
     DETOXED_LARK_DOC_WORKFLOW_STUB,
     LARK_DOC_WORKFLOW_RELPATH,
+    LEGACY_RULE_FILES,
     MANAGED_MARKER,
     RULE_BLOCK,
     RULE_END_MARKER,
@@ -49,6 +50,7 @@ class ApplyReport:
     detoxed_workflow: bool = False
     slimmed: list[str] = field(default_factory=list)
     rules_updated: list[Path] = field(default_factory=list)
+    rules_cleaned: list[Path] = field(default_factory=list)
     gemini_updated: bool = False
     dry_run: bool = False
 
@@ -250,8 +252,7 @@ def _env_rule_paths() -> list[Path]:
     extra: list[Path] = []
     gemini_home = os.environ.get("GEMINI_HOME", "").strip()
     if gemini_home:
-        base = Path(gemini_home).expanduser()
-        extra.extend([base / "GEMINI.md", base / "config" / "GEMINI.md"])
+        extra.append(Path(gemini_home).expanduser() / "GEMINI.md")
     claude_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
     if claude_dir:
         extra.append(Path(claude_dir).expanduser() / "CLAUDE.md")
@@ -259,6 +260,28 @@ def _env_rule_paths() -> list[Path]:
     if codex_home:
         extra.append(Path(codex_home).expanduser() / "AGENTS.md")
     return extra
+
+
+def _legacy_rule_paths(cfg: DetoxConfig, active_targets: list[Path]) -> list[Path]:
+    """Return deprecated rule paths from v0.2.0/v0.2.1 that would double-load in Antigravity."""
+    if not cfg.uses_default_rule_files:
+        return []
+    candidates = [Path(item).expanduser() for item in LEGACY_RULE_FILES]
+    gemini_home = os.environ.get("GEMINI_HOME", "").strip()
+    if gemini_home:
+        candidates.append(Path(gemini_home).expanduser() / "config" / "GEMINI.md")
+    active_resolved = {p.resolve(strict=False) for p in active_targets}
+    seen: set[Path] = set()
+    result: list[Path] = []
+    for path in candidates:
+        if not path.is_file():
+            continue
+        resolved = path.resolve(strict=False)
+        if resolved in active_resolved or resolved in seen:
+            continue
+        seen.add(resolved)
+        result.append(path)
+    return result
 
 
 def _env_agent_skill_dirs() -> list[Path]:
@@ -357,7 +380,7 @@ def _upsert_rule_file(path: Path, dry_run: bool) -> bool:
     return True
 
 
-def _clean_rule_file(path: Path) -> bool:
+def _clean_rule_file(path: Path, dry_run: bool = False) -> bool:
     if not path.is_file():
         return False
     existing = path.read_text(encoding="utf-8")
@@ -367,11 +390,12 @@ def _clean_rule_file(path: Path) -> bool:
     )
     if not pattern.search(existing):
         return False
-    cleaned = pattern.sub("\n", existing).strip()
-    if cleaned:
-        path.write_text(cleaned + "\n", encoding="utf-8")
-    else:
-        path.unlink()
+    if not dry_run:
+        cleaned = pattern.sub("\n", existing).strip()
+        if cleaned:
+            path.write_text(cleaned + "\n", encoding="utf-8")
+        else:
+            path.unlink()
     return True
 
 
@@ -468,11 +492,16 @@ def apply_detox(cfg: DetoxConfig, dry_run: bool = False) -> ApplyReport:
                 if not dry_run:
                     skill_md.write_text(updated, encoding="utf-8")
 
-    # 5. Upsert global rule guardrails across configured/detected agent instruction files.
+    # 5. Upsert global rule guardrails across configured/detected agent instruction files,
+    #    and strip deprecated config/GEMINI.md entries from v0.2.0/v0.2.1 to avoid double loading.
     if cfg.manage_gemini_md:
-        for rule_path in target_rule_paths(cfg):
+        active_rules = target_rule_paths(cfg)
+        for rule_path in active_rules:
             if _upsert_rule_file(rule_path, dry_run):
                 report.rules_updated.append(rule_path)
+        for legacy_path in _legacy_rule_paths(cfg, active_rules):
+            if _clean_rule_file(legacy_path, dry_run=dry_run):
+                report.rules_cleaned.append(legacy_path)
         report.gemini_updated = bool(report.rules_updated)
 
     return report
@@ -562,8 +591,9 @@ def restore_all(cfg: DetoxConfig) -> RestoreReport:
                     bak.unlink()
             _prune_empty_dirs(files_root)
 
-    # 3. Clean managed guardrail blocks across rule files (unlinking files left empty).
-    for rule_path in target_rule_paths(cfg, include_existing_only=True):
+    # 3. Clean managed guardrail blocks across rule files (including legacy config/GEMINI.md).
+    active_rules = target_rule_paths(cfg, include_existing_only=True)
+    for rule_path in [*active_rules, *_legacy_rule_paths(cfg, active_rules)]:
         if _clean_rule_file(rule_path):
             report.rules_cleaned.append(rule_path)
     report.gemini_cleaned = bool(report.rules_cleaned)

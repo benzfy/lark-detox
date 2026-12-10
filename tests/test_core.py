@@ -226,17 +226,27 @@ class LarkDetoxCoreTests(unittest.TestCase):
             "CLAUDE_CONFIG_DIR": str(claude_dir),
             "CODEX_HOME": str(codex_home),
         }
+        legacy_cfg_md = gemini_home / "config" / "GEMINI.md"
+        legacy_cfg_md.write_text(
+            "<!-- lark-detox:start -->\nold block\n<!-- lark-detox:end -->\n",
+            encoding="utf-8",
+        )
         with mock.patch.dict("os.environ", env, clear=False):
+            dry = apply_detox(cfg, dry_run=True)
+            self.assertEqual(dry.rules_cleaned, [legacy_cfg_md])
+            self.assertTrue(legacy_cfg_md.exists())
+
             report = apply_detox(cfg)
             self.assertEqual(
                 set(report.rules_updated),
                 {
                     gemini_home / "GEMINI.md",
-                    gemini_home / "config" / "GEMINI.md",
                     claude_dir / "CLAUDE.md",
                     codex_home / "AGENTS.md",
                 },
             )
+            self.assertEqual(report.rules_cleaned, [legacy_cfg_md])
+            self.assertFalse(legacy_cfg_md.exists())
             summaries = inspect_agent_skill_symlinks(cfg)
             self.assertEqual(len(summaries), 1)
             self.assertEqual(summaries[0].directory, gemini_home / "config" / "skills")
