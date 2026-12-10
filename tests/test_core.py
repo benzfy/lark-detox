@@ -2,22 +2,29 @@
 
 from __future__ import annotations
 
+import argparse
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from lark_detox.cli import cmd_update
 from lark_detox.config import DetoxConfig
 from lark_detox.core import (
     apply_detox,
     disable_skills,
     enable_skills,
     extract_frontmatter_description,
+    inspect_agent_skill_symlinks,
     is_gemini_md_managed,
     is_managed_skill_md,
+    is_rule_file_managed,
+    lark_doc_workflow_state,
     list_lark_skills,
     replace_frontmatter_description,
     restore_all,
 )
+from lark_detox.templates import LARK_DOC_WORKFLOW_RELPATH
 
 
 def _make_skill(root: Path, name: str, description: str, multiline: bool = False) -> Path:
@@ -34,17 +41,20 @@ def _make_skill(root: Path, name: str, description: str, multiline: bool = False
 class LarkDetoxCoreTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        base = Path(self.tmp.name)
-        self.skills_dir = base / "skills"
-        self.disabled_dir = base / "skills-disabled"
-        self.backup_dir = base / "backups"
-        self.gemini_md = base / "GEMINI.md"
+        self.base = Path(self.tmp.name)
+        self.skills_dir = self.base / "skills"
+        self.disabled_dir = self.base / "skills-disabled"
+        self.backup_dir = self.base / "backups"
+        self.gemini_md = self.base / "GEMINI.md"
         self.skills_dir.mkdir()
 
         # Non-lark skill must never be touched.
         _make_skill(self.skills_dir, "obsidian", "Obsidian vault helper")
-        # Kept lark skills.
-        _make_skill(self.skills_dir, "lark-doc", "Official bloated lark-doc description")
+        # Kept lark skills, including official authoring workflow reference.
+        doc_dir = _make_skill(self.skills_dir, "lark-doc", "Official bloated lark-doc description")
+        refs = doc_dir / "references"
+        refs.mkdir()
+        (refs / "lark-doc-create-workflow.md").write_text("# Official Authoring Workflow\n", encoding="utf-8")
         _make_skill(self.skills_dir, "lark-im", "Very long IM description " * 20, multiline=True)
         _make_skill(self.skills_dir, "lark-shared", "Shared auth guide")
         # Disabled lark skills.
@@ -75,14 +85,19 @@ class LarkDetoxCoreTests(unittest.TestCase):
     def test_apply_idempotent_and_restore(self) -> None:
         orig_doc = (self.skills_dir / "lark-doc" / "SKILL.md").read_text(encoding="utf-8")
         orig_im = (self.skills_dir / "lark-im" / "SKILL.md").read_text(encoding="utf-8")
+        workflow_path = self.skills_dir / LARK_DOC_WORKFLOW_RELPATH
+        orig_wf = workflow_path.read_text(encoding="utf-8")
 
         dry = apply_detox(self.cfg, dry_run=True)
         self.assertEqual(
             sorted(dry.disabled),
             ["lark-attendance", "lark-minutes", "lark-whiteboard-cli"],
         )
+        self.assertTrue(dry.detoxed_doc)
+        self.assertTrue(dry.detoxed_workflow)
         self.assertEqual(sorted(dry.slimmed), ["lark-im", "lark-shared"])
         self.assertTrue((self.skills_dir / "lark-attendance").exists())
+        self.assertEqual(workflow_path.read_text(encoding="utf-8"), orig_wf)
 
         report = apply_detox(self.cfg)
         self.assertEqual(
@@ -90,6 +105,8 @@ class LarkDetoxCoreTests(unittest.TestCase):
             ["lark-attendance", "lark-minutes", "lark-whiteboard-cli"],
         )
         self.assertTrue(report.detoxed_doc)
+        self.assertTrue(report.detoxed_workflow)
+        self.assertEqual(lark_doc_workflow_state(self.cfg), "detoxed")
         self.assertIn("lark-im", report.slimmed)
         self.assertTrue(report.gemini_updated)
 
@@ -102,16 +119,18 @@ class LarkDetoxCoreTests(unittest.TestCase):
         report2 = apply_detox(self.cfg)
         self.assertEqual(report2.disabled, [])
         self.assertFalse(report2.detoxed_doc)
+        self.assertFalse(report2.detoxed_workflow)
         self.assertEqual(report2.slimmed, [])
         self.assertFalse(report2.gemini_updated)
 
-        # Simulate upstream `lark-cli update` reinstalling disabled skills + overwriting lark-doc.
+        # Simulate upstream `lark-cli update` reinstalling disabled skills + overwriting lark-doc & workflow.
         _make_skill(self.skills_dir, "lark-attendance", "Upstream v2 attendance")
         _make_skill(self.skills_dir, "lark-doc", "Upstream v2 bloated lark-doc")
+        workflow_path.write_text("# Official Authoring Workflow v2\n", encoding="utf-8")
         report3 = apply_detox(self.cfg)
         self.assertEqual(report3.disabled, ["lark-attendance"])
         self.assertTrue(report3.detoxed_doc)
-        # Ensure no nested directory bug happened in disabled_dir.
+        self.assertTrue(report3.detoxed_workflow)
         self.assertFalse((self.disabled_dir / "lark-attendance" / "lark-attendance").exists())
 
         # Restore everything cleanly.
@@ -122,13 +141,65 @@ class LarkDetoxCoreTests(unittest.TestCase):
         )
         self.assertIn("lark-doc", restored.restored_files)
         self.assertIn("lark-im", restored.restored_files)
+        self.assertIn(LARK_DOC_WORKFLOW_RELPATH, restored.restored_files)
         self.assertTrue(restored.gemini_cleaned)
         self.assertFalse(is_gemini_md_managed(self.cfg))
         self.assertIn("# My Personal Rules", self.gemini_md.read_text(encoding="utf-8"))
-        # lark-doc backup was refreshed to v2 when upstream updated; lark-im matches orig_im.
         self.assertEqual((self.skills_dir / "lark-im" / "SKILL.md").read_text(encoding="utf-8"), orig_im)
         self.assertIn("Upstream v2 bloated lark-doc", (self.skills_dir / "lark-doc" / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertEqual(workflow_path.read_text(encoding="utf-8"), "# Official Authoring Workflow v2\n")
+        self.assertFalse((self.backup_dir / "files").exists())
         self.assertNotEqual(orig_doc, "")
+
+    def test_multi_rule_files_and_unlink_empty_on_restore(self) -> None:
+        claude_md = self.base / "claude" / "CLAUDE.md"
+        codex_md = self.base / "codex" / "AGENTS.md"
+        claude_md.parent.mkdir()
+        codex_md.parent.mkdir()
+        codex_md.write_text("# Codex rules\n", encoding="utf-8")
+
+        cfg = DetoxConfig(
+            skills_dir=str(self.skills_dir),
+            disabled_dir=str(self.disabled_dir),
+            backup_dir=str(self.backup_dir),
+            rule_files=[str(claude_md), str(codex_md)],
+            keep_skills=["lark-doc", "lark-im", "lark-shared"],
+        )
+        report = apply_detox(cfg)
+        self.assertEqual(report.rules_updated, [claude_md, codex_md])
+        self.assertTrue(is_rule_file_managed(claude_md))
+        self.assertTrue(is_rule_file_managed(codex_md))
+
+        restored = restore_all(cfg)
+        self.assertEqual(restored.rules_cleaned, [claude_md, codex_md])
+        # Newly created rule file is deleted instead of left 0-byte.
+        self.assertFalse(claude_md.exists())
+        self.assertEqual(codex_md.read_text(encoding="utf-8"), "# Codex rules\n")
+
+    def test_suite_layout_skill_is_skipped(self) -> None:
+        _make_skill(self.skills_dir, "lark-suite", "Combined suite skill")
+        report = apply_detox(self.cfg)
+        self.assertEqual(report.skipped, ["lark-suite"])
+        self.assertTrue((self.skills_dir / "lark-suite" / "SKILL.md").is_file())
+
+    def test_symlink_inspection_classifies_disabled_vs_broken(self) -> None:
+        agent_skills = self.base / "agent-skills"
+        agent_skills.mkdir()
+        (agent_skills / "lark-attendance").symlink_to(self.skills_dir / "lark-attendance")
+        (agent_skills / "lark-doc").symlink_to(self.skills_dir / "lark-doc")
+        (agent_skills / "lark-ghost").symlink_to(self.base / "missing-target")
+
+        apply_detox(self.cfg)
+        summaries = inspect_agent_skill_symlinks(self.cfg, [str(agent_skills)])
+        self.assertEqual(len(summaries), 1)
+        self.assertEqual(summaries[0].disabled_links, 1)
+        self.assertEqual(summaries[0].broken_links, ["lark-ghost"])
+
+    def test_cmd_update_missing_binary(self) -> None:
+        args = argparse.Namespace(force=False, config=None)
+        with mock.patch("lark_detox.cli.subprocess.run", side_effect=FileNotFoundError):
+            rc = cmd_update(self.cfg, args)
+        self.assertEqual(rc, 127)
 
     def test_enable_disable_short_names(self) -> None:
         apply_detox(self.cfg)

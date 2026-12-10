@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from dataclasses import dataclass, field
@@ -9,12 +10,16 @@ from pathlib import Path
 
 from .config import DetoxConfig
 from .templates import (
+    DEFAULT_AGENT_SKILL_DIRS,
     DETOXED_LARK_DOC_SKILL,
-    GEMINI_END_MARKER,
-    GEMINI_RULE_BLOCK,
-    GEMINI_START_MARKER,
+    DETOXED_LARK_DOC_WORKFLOW_STUB,
+    LARK_DOC_WORKFLOW_RELPATH,
     MANAGED_MARKER,
+    RULE_BLOCK,
+    RULE_END_MARKER,
+    RULE_START_MARKER,
     SLIM_DESCRIPTIONS,
+    SUITE_SKILL_NAME,
 )
 
 
@@ -29,11 +34,21 @@ class SkillInfo:
 
 
 @dataclass
+class SymlinkDirSummary:
+    directory: Path
+    disabled_links: int = 0
+    broken_links: list[str] = field(default_factory=list)
+
+
+@dataclass
 class ApplyReport:
     disabled: list[str] = field(default_factory=list)
     enabled: list[str] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
     detoxed_doc: bool = False
+    detoxed_workflow: bool = False
     slimmed: list[str] = field(default_factory=list)
+    rules_updated: list[Path] = field(default_factory=list)
     gemini_updated: bool = False
     dry_run: bool = False
 
@@ -42,6 +57,7 @@ class ApplyReport:
 class RestoreReport:
     re_enabled: list[str] = field(default_factory=list)
     restored_files: list[str] = field(default_factory=list)
+    rules_cleaned: list[Path] = field(default_factory=list)
     gemini_cleaned: bool = False
 
 
@@ -151,14 +167,20 @@ def backup_file_path(cfg: DetoxConfig, skill_name: str) -> Path:
     return cfg.backup_path / f"{skill_name}.SKILL.md.orig"
 
 
+def backup_rel_file_path(cfg: DetoxConfig, rel_path: str) -> Path:
+    return cfg.backup_path / "files" / f"{rel_path}.orig"
+
+
+def _backup_if_unmanaged_to(src_file: Path, dst_backup: Path, dry_run: bool) -> None:
+    content = src_file.read_text(encoding="utf-8")
+    if is_managed_skill_md(content) or dry_run:
+        return
+    dst_backup.parent.mkdir(parents=True, exist_ok=True)
+    dst_backup.write_text(content, encoding="utf-8")
+
+
 def _backup_if_unmanaged(cfg: DetoxConfig, skill_name: str, skill_md: Path, dry_run: bool) -> None:
-    content = skill_md.read_text(encoding="utf-8")
-    if is_managed_skill_md(content):
-        return
-    if dry_run:
-        return
-    cfg.backup_path.mkdir(parents=True, exist_ok=True)
-    backup_file_path(cfg, skill_name).write_text(content, encoding="utf-8")
+    _backup_if_unmanaged_to(skill_md, backup_file_path(cfg, skill_name), dry_run)
 
 
 def _move_skill_dir(src: Path, dst: Path) -> None:
@@ -166,6 +188,28 @@ def _move_skill_dir(src: Path, dst: Path) -> None:
     if dst.exists():
         shutil.rmtree(dst)
     shutil.move(str(src), str(dst))
+
+
+def _prune_empty_dirs(root: Path) -> None:
+    if not root.is_dir():
+        return
+    for dirpath in sorted((p for p in root.rglob("*") if p.is_dir()), reverse=True):
+        try:
+            dirpath.rmdir()
+        except OSError:
+            pass
+    try:
+        root.rmdir()
+    except OSError:
+        pass
+
+
+def lark_doc_workflow_state(cfg: DetoxConfig) -> str:
+    workflow_md = cfg.skills_path / LARK_DOC_WORKFLOW_RELPATH
+    if not workflow_md.is_file():
+        return "missing"
+    text = workflow_md.read_text(encoding="utf-8")
+    return "detoxed" if is_managed_skill_md(text) else "official"
 
 
 def list_lark_skills(cfg: DetoxConfig) -> list[SkillInfo]:
@@ -202,20 +246,71 @@ def count_all_enabled_skills(cfg: DetoxConfig) -> int:
     )
 
 
-def _upsert_gemini_md(cfg: DetoxConfig, dry_run: bool) -> bool:
-    path = cfg.gemini_md_path
+def inspect_agent_skill_symlinks(
+    cfg: DetoxConfig,
+    agent_dirs: list[str] | None = None,
+) -> list[SymlinkDirSummary]:
+    """Summarize dangling lark-* symlinks across common agent skill directories."""
+    skills_root = cfg.skills_path.resolve(strict=False)
+    results: list[SymlinkDirSummary] = []
+    for raw in agent_dirs if agent_dirs is not None else DEFAULT_AGENT_SKILL_DIRS:
+        directory = Path(raw).expanduser()
+        if not directory.is_dir():
+            continue
+        if directory.resolve(strict=False) == skills_root:
+            continue
+        summary = SymlinkDirSummary(directory=directory)
+        for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+            if not entry.name.startswith("lark-") or not entry.is_symlink():
+                continue
+            if entry.exists():
+                continue
+            raw_target = Path(os.readlink(entry))
+            resolved_target = (
+                raw_target.resolve(strict=False)
+                if raw_target.is_absolute()
+                else (entry.parent / raw_target).resolve(strict=False)
+            )
+            expected_source = skills_root / entry.name
+            if resolved_target == expected_source and (cfg.disabled_path / entry.name).is_dir():
+                summary.disabled_links += 1
+            else:
+                summary.broken_links.append(entry.name)
+        if summary.disabled_links or summary.broken_links:
+            results.append(summary)
+    return results
+
+
+def target_rule_paths(cfg: DetoxConfig, *, include_existing_only: bool = True) -> list[Path]:
+    """Return deduplicated rule paths applicable to this environment."""
+    candidates = cfg.resolved_rule_paths()
+    seen_resolved: set[Path] = set()
+    targets: list[Path] = []
+    for path in candidates:
+        resolved = path.resolve(strict=False)
+        if resolved in seen_resolved:
+            continue
+        if cfg.uses_default_rule_files and include_existing_only:
+            if not path.exists() and not path.parent.is_dir():
+                continue
+        seen_resolved.add(resolved)
+        targets.append(path)
+    return targets
+
+
+def _upsert_rule_file(path: Path, dry_run: bool) -> bool:
     existing = path.read_text(encoding="utf-8") if path.exists() else ""
 
     pattern = re.compile(
-        re.escape(GEMINI_START_MARKER) + r".*?" + re.escape(GEMINI_END_MARKER) + r"\n?",
+        re.escape(RULE_START_MARKER) + r".*?" + re.escape(RULE_END_MARKER) + r"\n?",
         re.S,
     )
     if pattern.search(existing):
-        updated = pattern.sub(GEMINI_RULE_BLOCK, existing, count=1)
+        updated = pattern.sub(RULE_BLOCK, existing, count=1)
     else:
         sep = "\n" if existing and not existing.endswith("\n") else ""
         blank = "\n" if existing.strip() else ""
-        updated = f"{existing}{sep}{blank}{GEMINI_RULE_BLOCK}"
+        updated = f"{existing}{sep}{blank}{RULE_BLOCK}"
 
     if updated == existing:
         return False
@@ -225,27 +320,37 @@ def _upsert_gemini_md(cfg: DetoxConfig, dry_run: bool) -> bool:
     return True
 
 
-def _clean_gemini_md(cfg: DetoxConfig) -> bool:
-    path = cfg.gemini_md_path
-    if not path.exists():
+def _clean_rule_file(path: Path) -> bool:
+    if not path.is_file():
         return False
     existing = path.read_text(encoding="utf-8")
     pattern = re.compile(
-        r"\n?" + re.escape(GEMINI_START_MARKER) + r".*?" + re.escape(GEMINI_END_MARKER) + r"\n?",
+        r"\n?" + re.escape(RULE_START_MARKER) + r".*?" + re.escape(RULE_END_MARKER) + r"\n?",
         re.S,
     )
     if not pattern.search(existing):
         return False
     cleaned = pattern.sub("\n", existing).strip()
-    path.write_text((cleaned + "\n") if cleaned else "", encoding="utf-8")
+    if cleaned:
+        path.write_text(cleaned + "\n", encoding="utf-8")
+    else:
+        path.unlink()
     return True
 
 
-def is_gemini_md_managed(cfg: DetoxConfig) -> bool:
-    if not cfg.gemini_md_path.exists():
+def is_rule_file_managed(path: Path) -> bool:
+    if not path.is_file():
         return False
-    text = cfg.gemini_md_path.read_text(encoding="utf-8")
-    return GEMINI_START_MARKER in text and GEMINI_END_MARKER in text
+    text = path.read_text(encoding="utf-8")
+    return RULE_START_MARKER in text and RULE_END_MARKER in text
+
+
+def rule_files_status(cfg: DetoxConfig) -> list[tuple[Path, bool]]:
+    return [(p, is_rule_file_managed(p)) for p in target_rule_paths(cfg)]
+
+
+def is_gemini_md_managed(cfg: DetoxConfig) -> bool:
+    return any(active for _, active in rule_files_status(cfg))
 
 
 def apply_detox(cfg: DetoxConfig, dry_run: bool = False) -> ApplyReport:
@@ -256,6 +361,10 @@ def apply_detox(cfg: DetoxConfig, dry_run: bool = False) -> ApplyReport:
     if cfg.skills_path.exists():
         for entry in sorted(cfg.skills_path.iterdir(), key=lambda p: p.name):
             if not is_lark_skill_dir(entry):
+                continue
+            if entry.name == SUITE_SKILL_NAME and entry.name not in keep_set:
+                # Never silently disable `lark-cli --skills-layout suite`'s combined skill.
+                report.skipped.append(entry.name)
                 continue
             if entry.name not in keep_set:
                 report.disabled.append(entry.name)
@@ -277,15 +386,29 @@ def apply_detox(cfg: DetoxConfig, dry_run: bool = False) -> ApplyReport:
                     # Upstream update reinstalled it into skills_dir; drop stale disabled copy.
                     shutil.rmtree(entry)
 
-    # 3. Detox lark-doc SKILL.md.
-    lark_doc_md = cfg.skills_path / "lark-doc" / "SKILL.md"
-    if cfg.detox_lark_doc and lark_doc_md.is_file():
-        current = lark_doc_md.read_text(encoding="utf-8")
-        if current != DETOXED_LARK_DOC_SKILL:
-            _backup_if_unmanaged(cfg, "lark-doc", lark_doc_md, dry_run)
-            report.detoxed_doc = True
-            if not dry_run:
-                lark_doc_md.write_text(DETOXED_LARK_DOC_SKILL, encoding="utf-8")
+    # 3. Detox lark-doc SKILL.md and neutralize its bundled authoring workflow reference.
+    if cfg.detox_lark_doc:
+        lark_doc_md = cfg.skills_path / "lark-doc" / "SKILL.md"
+        if lark_doc_md.is_file():
+            current = lark_doc_md.read_text(encoding="utf-8")
+            if current != DETOXED_LARK_DOC_SKILL:
+                _backup_if_unmanaged(cfg, "lark-doc", lark_doc_md, dry_run)
+                report.detoxed_doc = True
+                if not dry_run:
+                    lark_doc_md.write_text(DETOXED_LARK_DOC_SKILL, encoding="utf-8")
+
+        workflow_md = cfg.skills_path / LARK_DOC_WORKFLOW_RELPATH
+        if workflow_md.is_file():
+            current_wf = workflow_md.read_text(encoding="utf-8")
+            if current_wf != DETOXED_LARK_DOC_WORKFLOW_STUB:
+                _backup_if_unmanaged_to(
+                    workflow_md,
+                    backup_rel_file_path(cfg, LARK_DOC_WORKFLOW_RELPATH),
+                    dry_run,
+                )
+                report.detoxed_workflow = True
+                if not dry_run:
+                    workflow_md.write_text(DETOXED_LARK_DOC_WORKFLOW_STUB, encoding="utf-8")
 
     # 4. Slim verbose descriptions on remaining kept lark-* skills.
     if cfg.slim_descriptions and cfg.skills_path.exists():
@@ -308,9 +431,12 @@ def apply_detox(cfg: DetoxConfig, dry_run: bool = False) -> ApplyReport:
                 if not dry_run:
                     skill_md.write_text(updated, encoding="utf-8")
 
-    # 5. Upsert GEMINI.md guardrail block.
+    # 5. Upsert global rule guardrails across configured/detected agent instruction files.
     if cfg.manage_gemini_md:
-        report.gemini_updated = _upsert_gemini_md(cfg, dry_run)
+        for rule_path in target_rule_paths(cfg):
+            if _upsert_rule_file(rule_path, dry_run):
+                report.rules_updated.append(rule_path)
+        report.gemini_updated = bool(report.rules_updated)
 
     return report
 
@@ -378,7 +504,7 @@ def restore_all(cfg: DetoxConfig) -> RestoreReport:
             else:
                 shutil.rmtree(entry)
 
-    # 2. Restore original SKILL.md files from backup_dir.
+    # 2. Restore original SKILL.md files and neutralized reference files from backup_dir.
     if cfg.backup_path.exists():
         for bak in sorted(cfg.backup_path.glob("*.SKILL.md.orig")):
             skill_name = bak.name.removesuffix(".SKILL.md.orig")
@@ -388,6 +514,20 @@ def restore_all(cfg: DetoxConfig) -> RestoreReport:
                 report.restored_files.append(skill_name)
                 bak.unlink()
 
-    # 3. Clean GEMINI.md guardrail block.
-    report.gemini_cleaned = _clean_gemini_md(cfg)
+        files_root = cfg.backup_path / "files"
+        if files_root.is_dir():
+            for bak in sorted(files_root.rglob("*.orig")):
+                rel_posix = bak.relative_to(files_root).as_posix().removesuffix(".orig")
+                target_file = cfg.skills_path / rel_posix
+                if target_file.parent.is_dir():
+                    target_file.write_text(bak.read_text(encoding="utf-8"), encoding="utf-8")
+                    report.restored_files.append(rel_posix)
+                    bak.unlink()
+            _prune_empty_dirs(files_root)
+
+    # 3. Clean managed guardrail blocks across rule files (unlinking files left empty).
+    for rule_path in target_rule_paths(cfg, include_existing_only=True):
+        if _clean_rule_file(rule_path):
+            report.rules_cleaned.append(rule_path)
+    report.gemini_cleaned = bool(report.rules_cleaned)
     return report
