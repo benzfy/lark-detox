@@ -246,19 +246,54 @@ def count_all_enabled_skills(cfg: DetoxConfig) -> int:
     )
 
 
+def _env_rule_paths() -> list[Path]:
+    extra: list[Path] = []
+    gemini_home = os.environ.get("GEMINI_HOME", "").strip()
+    if gemini_home:
+        base = Path(gemini_home).expanduser()
+        extra.extend([base / "GEMINI.md", base / "config" / "GEMINI.md"])
+    claude_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if claude_dir:
+        extra.append(Path(claude_dir).expanduser() / "CLAUDE.md")
+    codex_home = os.environ.get("CODEX_HOME", "").strip()
+    if codex_home:
+        extra.append(Path(codex_home).expanduser() / "AGENTS.md")
+    return extra
+
+
+def _env_agent_skill_dirs() -> list[Path]:
+    extra: list[Path] = []
+    for var, subpath in (
+        ("GEMINI_HOME", ("config", "skills")),
+        ("CLAUDE_CONFIG_DIR", ("skills",)),
+        ("CODEX_HOME", ("skills",)),
+    ):
+        val = os.environ.get(var, "").strip()
+        if val:
+            extra.append(Path(val).expanduser().joinpath(*subpath))
+    return extra
+
+
 def inspect_agent_skill_symlinks(
     cfg: DetoxConfig,
     agent_dirs: list[str] | None = None,
 ) -> list[SymlinkDirSummary]:
     """Summarize dangling lark-* symlinks across common agent skill directories."""
     skills_root = cfg.skills_path.resolve(strict=False)
+    candidates = (
+        [Path(raw).expanduser() for raw in agent_dirs]
+        if agent_dirs is not None
+        else [*[Path(raw).expanduser() for raw in DEFAULT_AGENT_SKILL_DIRS], *_env_agent_skill_dirs()]
+    )
+    seen_dirs: set[Path] = set()
     results: list[SymlinkDirSummary] = []
-    for raw in agent_dirs if agent_dirs is not None else DEFAULT_AGENT_SKILL_DIRS:
-        directory = Path(raw).expanduser()
+    for directory in candidates:
         if not directory.is_dir():
             continue
-        if directory.resolve(strict=False) == skills_root:
+        resolved_dir = directory.resolve(strict=False)
+        if resolved_dir == skills_root or resolved_dir in seen_dirs:
             continue
+        seen_dirs.add(resolved_dir)
         summary = SymlinkDirSummary(directory=directory)
         for entry in sorted(directory.iterdir(), key=lambda p: p.name):
             if not entry.name.startswith("lark-") or not entry.is_symlink():
@@ -284,6 +319,8 @@ def inspect_agent_skill_symlinks(
 def target_rule_paths(cfg: DetoxConfig, *, include_existing_only: bool = True) -> list[Path]:
     """Return deduplicated rule paths applicable to this environment."""
     candidates = cfg.resolved_rule_paths()
+    if cfg.uses_default_rule_files:
+        candidates = [*candidates, *_env_rule_paths()]
     seen_resolved: set[Path] = set()
     targets: list[Path] = []
     for path in candidates:

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lark-detox"
-version = "0.2.0"
+version = "0.2.1"
 description = "Trim noisy lark-cli AI skills and detox lark-doc's bureaucratic writing workflow."
 readme = "README.md"
 license = { text = "MIT" }

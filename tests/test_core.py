@@ -201,6 +201,47 @@ class LarkDetoxCoreTests(unittest.TestCase):
             rc = cmd_update(self.cfg, args)
         self.assertEqual(rc, 127)
 
+    def test_env_agent_homes_are_discovered(self) -> None:
+        gemini_home = self.base / "custom-gemini"
+        (gemini_home / "config" / "skills").mkdir(parents=True)
+        (gemini_home / "config" / "skills" / "lark-attendance").symlink_to(
+            self.skills_dir / "lark-attendance"
+        )
+        claude_dir = self.base / "custom-claude"
+        claude_dir.mkdir()
+        codex_home = self.base / "custom-codex"
+        codex_home.mkdir()
+        empty_home = self.base / "empty-home"
+        empty_home.mkdir()
+
+        cfg = DetoxConfig(
+            skills_dir=str(self.skills_dir),
+            disabled_dir=str(self.disabled_dir),
+            backup_dir=str(self.backup_dir),
+            keep_skills=["lark-doc", "lark-im", "lark-shared"],
+        )
+        env = {
+            "HOME": str(empty_home),
+            "GEMINI_HOME": str(gemini_home),
+            "CLAUDE_CONFIG_DIR": str(claude_dir),
+            "CODEX_HOME": str(codex_home),
+        }
+        with mock.patch.dict("os.environ", env, clear=False):
+            report = apply_detox(cfg)
+            self.assertEqual(
+                set(report.rules_updated),
+                {
+                    gemini_home / "GEMINI.md",
+                    gemini_home / "config" / "GEMINI.md",
+                    claude_dir / "CLAUDE.md",
+                    codex_home / "AGENTS.md",
+                },
+            )
+            summaries = inspect_agent_skill_symlinks(cfg)
+            self.assertEqual(len(summaries), 1)
+            self.assertEqual(summaries[0].directory, gemini_home / "config" / "skills")
+            self.assertEqual(summaries[0].disabled_links, 1)
+
     def test_enable_disable_short_names(self) -> None:
         apply_detox(self.cfg)
         enabled, missing = enable_skills(self.cfg, ["attendance"])
